@@ -753,15 +753,15 @@ class FaceTracker:
         return [float(box[i]) + float(vel[i]) for i in range(4)]
 
     @staticmethod
-    def _smooth_size(old, new, max_ratio=0.15, min_delta=8.0,
-                     max_aspect=1.7):
+    def _smooth_size(old, new, max_ratio=0.15, min_delta=4.0,
+                     max_aspect=2.2):
         """검출 박스 크기가 한 프레임에 급변하지 않게 제한한다.
 
         얼굴을 옷/가방으로 잘못 잡은 큰 박스가 한 프레임만 들어와도
         모자이크가 갑자기 커지는 것을 막는다. 중심은 새 검출을 따르고
-        폭/높이만 최대 ±15%씩 변한다. 작은 원거리 얼굴은 15%가 몇 px에
-        불과해 금방 뒤처지므로 최소 ±8px은 허용한다. 얼굴 박스가 세로로
-        길어지면(몸통 오검출) 가로/세로 비율도 2.2 이내로 제한한다.
+        폭/높이만 최대 ±15%씩 변한다. 작은 원거리 얼굴도 4px씩 따라가면
+        30fps에서 초당 120px로 충분하고, 8px씩 뛰며 커졌다 작아지는
+        깜빡임을 막는다. 얼굴 박스 종횡비는 2.2 이내로 제한한다.
         """
         if old is None:
             return [float(v) for v in new]
@@ -770,8 +770,8 @@ class FaceTracker:
         nw = max(1.0, float(new[2]) - float(new[0]))
         nh = max(1.0, float(new[3]) - float(new[1]))
         r = max(0.01, float(max_ratio))
-        dw = max(ow * r, float(min_delta))
-        dh = max(oh * r, float(min_delta))
+        dw = max(ow * r, min(4.0, ow * 0.10, float(min_delta)))
+        dh = max(oh * r, min(4.0, oh * 0.10, float(min_delta)))
         w = min(ow + dw, max(ow - dw, nw))
         h = min(oh + dh, max(oh - dh, nh))
         if h > max_aspect * w:

@@ -491,6 +491,7 @@ class FacePolyCache:
         self._call_no = 0
         self.last_advanced = False
         self.last_yaw = 0.0
+        self._last_use_parse = True
 
     def precompute(self, frame_bgr, items):
         """Run the expensive mask refiner once per frame for all faces.
@@ -504,17 +505,16 @@ class FacePolyCache:
         self._skip_frame = None
         self._call_no += 1
         items = list(items or [])
-        try:
-            max_parse = max(0, int(os.environ.get(
-                "MOSAIC_FACE_PARSE_MAX_FACES", "6")))
-        except (TypeError, ValueError):
-            max_parse = 6
-        use_parse = (self.advanced and len(items) <= max_parse)
-        try:
-            adv_min = max(0, int(os.environ.get(
-                "MOSAIC_FACE_ADV_MIN_SIDE", "44")))
-        except (TypeError, ValueError):
-            adv_min = 44
+        # parser on/off가 프레임마다 바뀌면 마스크 모양이 깜빡인다.
+        # 6명 이하면 켜고 10명 이상이면 끄고, 그 사이는 이전 값을 유지한다.
+        if self.advanced and len(items) <= 6:
+            use_parse = True
+        elif len(items) >= 10:
+            use_parse = False
+        else:
+            use_parse = bool(self.advanced and getattr(
+                self, "_last_use_parse", True))
+        self._last_use_parse = bool(use_parse)
         # A crowded scene (subway, crowd) can contain 20+ faces.  Running the
         # parser per face every frame is slower than the rest of the render
         # combined.  SAM 2 still refines the shape; the relative polygon from
@@ -557,8 +557,16 @@ class FacePolyCache:
                 continue
             if bx[2] - bx[0] < 4 or bx[3] - bx[1] < 4:
                 continue
-            _adv_item = (self.advanced
-                         and min(bx[2] - bx[0], bx[3] - bx[1]) >= adv_min)
+            _side = min(bx[2] - bx[0], bx[3] - bx[1])
+            _was_adv = bool(
+                (self.mem.get(tid) or {}).get("advanced", False))
+            # advanced on/off가 44px 경계에서 진동하면 마스크가
+            # 폴리곤/박스를 오가며 깜빡인다. 켜져 있던 트랙은 38px까지
+            # 유지하고, 꺼져 있던 트랙은 50px부터 켠다.
+            if _was_adv:
+                _adv_item = bool(self.advanced and _side >= 38)
+            else:
+                _adv_item = bool(self.advanced and _side >= 50)
             try:
                 poly = self.mesh.polygon_for_box(
                     frame_bgr, bx, advanced=_adv_item,
@@ -587,7 +595,9 @@ class FacePolyCache:
         if b and 0.60 * b <= side <= 1.60 * b:
             return b
         nxt = max(16, int(round(side / 16.0)) * 16)
-        b = int(round(0.5 * b + 0.5 * nxt)) if b else nxt
+        # 블록 크기가 프레임마다 바뀌면 타일 전체가 다시 그려져 깜빡인다.
+        # 급격한 점프 대신 20%씩만 따라가게 한다.
+        b = int(round(0.8 * b + 0.2 * nxt)) if b else nxt
         self.buckets[tid] = b
         return b
 
@@ -667,14 +677,22 @@ class FacePolyCache:
             rel_new = _resample_closed(_to_rel(poly, bx), 48)
             if rel_new is not None:
                 blend = False
+                _iou = 0.0
                 if m is not None and m["age"] <= 4:
                     try:
                         old_proj = _from_rel(m["rel"], bx)
-                        blend = _poly_iou(old_proj, poly) >= 0.55
+                        _iou = _poly_iou(old_proj, poly)
+                        blend = _iou >= 0.35
                     except Exception:
                         blend = False
                 if blend:
                     rel = (1.0 - self.alpha) * m["rel"] + self.alpha * rel_new
+                    adv = adv or bool(m.get("advanced", False))
+                elif m is not None and _iou > 0.0:
+                    # 옆모습 전환처럼 모양이 크게 바뀌어도 완전히
+                    # 교체하지 않고 절반만 섞어 깜빡임/급성장을 줄인다.
+                    _a = float(self.alpha) * 0.5
+                    rel = (1.0 - _a) * m["rel"] + _a * rel_new
                     adv = adv or bool(m.get("advanced", False))
                 else:
                     rel = rel_new

@@ -579,6 +579,8 @@ def _tail_face_guard(frame, faces_now, done, total, fps,
     if int(done) < int(total) - tail:
         return dict(faces_now)
     out = dict(faces_now)
+    # tids를 알아야 드리프트된 트랙을 합칠 수 있다.
+    tids = list(out.keys())
     known = [list(b) for b in out.values()]
     fn = detector or detect_faces
     try:
@@ -586,6 +588,23 @@ def _tail_face_guard(frame, faces_now, done, total, fps,
     except Exception:
         return out
     for i, (tb, _ts) in enumerate(dets):
+        _best = -1
+        _best_ov = 0.0
+        for _tid, _kb in zip(tids, known):
+            try:
+                _ov = _overlap_ratio(tb, _kb)
+            except Exception:
+                _ov = 0.0
+            if _ov > _best_ov:
+                _best_ov, _best = _ov, _tid
+        if _best_ov > 0.15 and _best in out:
+            # 트래커가 흘러간 경우 재검출로 위치를 바로잡는다.
+            # 새 ID를 추가하면 겹친 모자이크 2개가 깜빡인다.
+            try:
+                out[_best] = [float(v) for v in tb]
+            except (TypeError, ValueError):
+                pass
+            continue
         if any(_overlap_ratio(tb, kb) > 0.35 for kb in known):
             continue
         out[2_000_000_000 + int(done) * 100 + i] = [
@@ -1670,9 +1689,9 @@ class MosaicJob:
                                     _upper = True
                                 break
                             if _upper:
-                                _sx, _sy, _by = 0.30, 0.10, 1.80
+                                _sx, _sy, _by = 0.18, 0.08, 0.60
                             else:
-                                _sx, _sy, _by = 0.15, 0.05, 0.35
+                                _sx, _sy, _by = 0.10, 0.04, 0.22
                             _exp = FaceBox([
                                 max(0.0, float(_b[0]) - _sx * _bw),
                                 max(0.0, float(_b[1]) - _sy * _bh),
@@ -1738,7 +1757,22 @@ class MosaicJob:
                             frame_h=frame.shape[0],
                             heads=fresh_heads)
                         if not _ok:
-                            _ok = _in_wide_person(t.box, persons_now)
+                            # 누운 사람 등 가로로 넓은 person에서는 얼굴이
+                            # 아래쪽에 있을 수 있어 wide이면 통과시킨다.
+                            # 단, 팔/손 오검출이 그대로 통과하는 것을 막기
+                            # 위해 트랙 점수가 높거나 포즈 머리와 겹칠 때만
+                            # 허용한다.
+                            if _in_wide_person(t.box, persons_now):
+                                try:
+                                    _tscore = float(
+                                        getattr(t, "score", 0.0))
+                                except (TypeError, ValueError):
+                                    _tscore = 0.0
+                                _head_overlap = any(
+                                    _overlap_ratio(t.box, h) > 0.25
+                                    for h in fresh_heads)
+                                if _tscore >= 0.75 or _head_overlap:
+                                    _ok = True
                         if _ok:
                             _fdict[t.tid] = list(t.box)
                     # YOLO 강제 박스를 슬롯 ID로 유지한다. 검출기가 1~2프레임
@@ -1789,8 +1823,43 @@ class MosaicJob:
                         if _best_id is None:
                             _best_id = force_next
                             force_next += 1
+                        # 강제 슬롯도 트랙처럼 급격히 커지지 않게 제한한다.
+                        # YOLO 박스가 1프레임만 크게 튀면 모자이크가 갑자기
+                        # 커졌다가 작아지는 깜빡임이 된다.
+                        try:
+                            _prev = force_slots.get(_best_id, {}).get("box")
+                        except (TypeError, ValueError, AttributeError):
+                            _prev = None
+                        _new_box = list(_fb)
+                        if _prev is not None:
+                            try:
+                                _pw = max(1.0, float(_prev[2])
+                                          - float(_prev[0]))
+                                _ph = max(1.0, float(_prev[3])
+                                          - float(_prev[1]))
+                                _nw = max(1.0, float(_new_box[2])
+                                          - float(_new_box[0]))
+                                _nh = max(1.0, float(_new_box[3])
+                                          - float(_new_box[1]))
+                                if (_nw > _pw * 1.25 or _nh > _ph * 1.25
+                                        or _nw < _pw * 0.75
+                                        or _nh < _ph * 0.75):
+                                    _cx = (float(_new_box[0])
+                                           + float(_new_box[2])) / 2.0
+                                    _cy = (float(_new_box[1])
+                                           + float(_new_box[3])) / 2.0
+                                    _w = min(max(_nw, _pw * 0.85),
+                                             _pw * 1.15)
+                                    _h = min(max(_nh, _ph * 0.85),
+                                             _ph * 1.15)
+                                    _new_box = [_cx - _w / 2.0,
+                                                _cy - _h / 2.0,
+                                                _cx + _w / 2.0,
+                                                _cy + _h / 2.0]
+                            except (TypeError, ValueError, IndexError):
+                                pass
                         force_slots[_best_id] = {
-                            "box": list(_fb), "score": float(_fs),
+                            "box": list(_new_box), "score": float(_fs),
                             "misses": 0}
                         _used_slots.add(_best_id)
                     for _sid in list(force_slots):
@@ -2136,11 +2205,19 @@ class MosaicJob:
                                     continue
                         poly, _fresh = face_cache.polygon(frame, tid, box)
                         _adv = bool(getattr(face_cache, "last_advanced", False))
+                        # 새로 계산된 마스크는 엄격하게, 캐시 투영은 관대하게
+                        # 판정한다. 1프레임만 흔들려도 폴리곤/박스를 오가면
+                        # 깜빡임으로 보이기 때문이다.
+                        try:
+                            _cov_thr = float(os.environ.get(
+                                "MOSAIC_FACE_MIN_COVER", "0.58"))
+                        except (TypeError, ValueError):
+                            _cov_thr = 0.58
+                        if not _fresh:
+                            _cov_thr = min(_cov_thr, 0.40)
                         _poly_ok = (
                             _poly_face_ok(
-                                poly, box,
-                                float(os.environ.get(
-                                    "MOSAIC_FACE_MIN_COVER", "0.58")))
+                                poly, box, _cov_thr)
                             if _adv else
                             (poly is not None
                              and _poly_covers_box(
