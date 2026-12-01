@@ -531,7 +531,11 @@ class RenderQueue:
                                 "MOSAIC_FACE_AUDIT_FIX", "1") != "0"):
                         fixed = face_audit.fix_audited_faces(
                             output_path,
-                            audit.get("frames") or audit.get("fixes") or [],
+                            # `frames`는 참고용 '의심' 목록이다. 여기에는
+                            # 점수 0.7대의 손/팔/자막 오검출도 섞여 있어
+                            # 전부 칠하면 얼굴 없는 곳에 사각형이 생긴다.
+                            # 실제로 칠할 고신뢰 목록인 `fixes`만 쓴다.
+                            audit.get("fixes") or [],
                             style=plan.settings.style,
                             blocks=plan.settings.blocks,
                             blur=plan.settings.blur,

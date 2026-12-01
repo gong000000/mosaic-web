@@ -179,9 +179,11 @@ def queue_keepalive():
 
 @app.function(
     image=image,
-    # L4를 우선 쓰되, 용량이 없으면 T4/A10G/L40S/A100으로 자동 대체한다.
-    # (L4만 고정하면 Modal 용량이 없을 때 앱이 계속 로딩 상태로 남는다.)
-    gpu=["L4", "T4", "A10G", "L40S", "A100"],
+    # UI/큐/렌더 오케스트레이션만 담당한다. SAM 2.1/face parsing/OCR은
+    # mosaic-refiner GPU worker가 처리하므로 웹 컨테이너는 CPU로 충분하다.
+    # GPU를 요구하면 재배포 직후 GPU 재고가 없을 때 앱이 몇 분~몇 시간
+    # 'waiting to be scheduled'로 멈춘다. CPU로 두면 즉시 뜨고, 무거운
+    # 모델은 원격 워커에서 돌아 사용자 입장에서 서버가 항상 살아 있다.
     cpu=8.0,
     memory=16384,
     timeout=7200,

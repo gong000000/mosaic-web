@@ -466,6 +466,40 @@ def _from_rel(rel, box):
     return np.round(p).astype(np.int32)
 
 
+def _extend_chin(poly, box):
+    """턱수염/아래턱이 마스크 밖으로 남지 않게 폴리곤을 아래로 살짝 늘린다.
+
+    face-parsing/SAM은 '수염'을 머리카락으로 분류해 얼굴 박스 아래로
+    빼는 경우가 많다. 그러면 눈·코는 가려도 턱수염이 그대로 노출된다.
+    박스 아래 22%(최대 48px)까지 lower-face 캡을 붙여 실제 얼굴 윤곽을
+    덮는다. 매 프레임 같은 비율로 붙으므로 크기 점프는 없다.
+    """
+    if poly is None:
+        return None
+    try:
+        bx = [float(v) for v in box[:4]]
+        w = max(1.0, bx[2] - bx[0])
+        h = max(1.0, bx[3] - bx[1])
+        p = np.asarray(poly, np.float32).reshape(-1, 2)
+        if len(p) < 6:
+            return poly
+        bottom = float(p[:, 1].max())
+        target = bx[3] + min(0.22 * h, 48.0)
+        if bottom >= target - 1.0:
+            return poly
+        cap_y = max(float(bottom) - 0.06 * h, bx[1] + 0.55 * h)
+        cap = np.array([
+            [bx[0] + 0.24 * w, cap_y],
+            [bx[2] - 0.24 * w, cap_y],
+            [bx[2] - 0.30 * w, target],
+            [bx[0] + 0.30 * w, target],
+        ], np.float32)
+        hull = cv2.convexHull(np.vstack([p, cap]))
+        return hull.reshape(-1, 2).astype(np.int32)
+    except Exception:
+        return poly
+
+
 class FacePolyCache:
     """트랙별 얼굴 폴리곤 캐시. 깜빡임/지연 방지.
 
@@ -613,7 +647,7 @@ class FacePolyCache:
         if (self._skip_frame is frame_bgr and m is not None
                 and not force):
             self.last_advanced = bool(m.get("advanced", False))
-            return _from_rel(m["rel"], bx), False
+            return _extend_chin(_from_rel(m["rel"], bx), bx), False
         # 1) Precomputed polygon for this exact frame (SAM 2.1 embedding is
         #    built once, then each face is predicted from the same image).
         poly = None
@@ -630,7 +664,7 @@ class FacePolyCache:
             m["age"] += 1
             m["box"] = bx
             self.last_advanced = bool(m.get("advanced", False))
-            return _from_rel(m["rel"], bx), False
+            return _extend_chin(_from_rel(m["rel"], bx), bx), False
         # 3) Fresh mesh / SAM / face-parsing mask.
         if poly is None and self.mesh is not None:
             try:
@@ -701,13 +735,13 @@ class FacePolyCache:
                 if len(self.mem) > 128:
                     self.mem.pop(next(iter(self.mem)))
                 self.last_advanced = adv
-                return _from_rel(rel, bx), True
+                return _extend_chin(_from_rel(rel, bx), bx), True
         # 3) mesh 실패 → 옛 상대 모양을 현재 박스에 투영(고정형 점프 방지).
         if m is not None:
             m["age"] += 1
             m["box"] = bx
             self.last_advanced = bool(m.get("advanced", False))
-            return _from_rel(m["rel"], bx), False
+            return _extend_chin(_from_rel(m["rel"], bx), bx), False
         self.last_advanced = False
         return None, False
 

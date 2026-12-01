@@ -28,11 +28,12 @@ from .config import (CATEGORY_TYPE, ROOT_DIR, VLM_MODEL, canon_category,
                      category_type, plausible_box)
 from .models import MODEL_LOCK, get_model, get_thread_model
 from .detect import filter_contained, big_enough, iou, region_has_detail
-from .faces import (FaceBox, FaceTracker, detect_faces,
+from .faces import (FaceBox, FaceTrack, FaceTracker, detect_faces,
                     detect_faces_rotated,
                     detect_faces_yolo,
                     detect_faces_in_person_crops, expand_face_box,
-                    filter_faces_by_person, persons_without_faces,
+                    face_crop_supported, filter_faces_by_person,
+                    persons_without_faces,
                     scene_signature, is_scene_cut, _blend_angle)
 from .render import (_face_ratio, render_person_strict, render_person_roi,
                      render_region, render_face_ellipse, render_face_polygon,
@@ -769,6 +770,47 @@ def _poly_face_ok(poly, box, min_cov=0.45):
     return True
 
 
+def _match_head_box(face_box, heads):
+    """얼굴 박스와 가장 잘 겹치는 포즈 머리 박스를 찾는다."""
+    best, best_ov = None, 0.0
+    for hb in (heads or {}).values() if isinstance(heads, dict) else (heads or []):
+        try:
+            ov = _overlap_ratio(face_box, hb)
+        except Exception:
+            continue
+        if ov > best_ov:
+            best, best_ov = hb, ov
+    if best is None or best_ov < 0.35:
+        return None
+    return [float(v) for v in best[:4]]
+
+
+def _poly_covers_face(poly, box, min_cov=0.72):
+    """폴리곤이 얼굴 박스의 네 방향 가장자리까지 덮는지 확인한다.
+
+    면적 커버리지만 보면 옆모습에서 마스크가 얼굴의 60%를 덮어도
+    통과한다(반대쪽 볼/귀가 노출). 좌/우/상/하 가장자리 스트립을
+    각각 확인해, 한쪽이라도 비면 고정 얼굴형으로 대체하게 한다.
+    """
+    if poly is None:
+        return False
+    try:
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    except (TypeError, ValueError, IndexError):
+        return False
+    w, h = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    if not _poly_covers_box(poly, [x1, y1, x2, y2], float(min_cov)):
+        return False
+    sx, sy = max(2.0, w * 0.16), max(2.0, h * 0.16)
+    strips = (
+        [x1, y1, x1 + sx, y2],
+        [x2 - sx, y1, x2, y2],
+        [x1, y1, x2, y1 + sy],
+        [x1, y2 - sy, x2, y2],
+    )
+    return all(_poly_covers_box(poly, s, 0.45) for s in strips)
+
+
 def _face_upper_ok(box, persons, max_frac=0.42, frame_h=None,
                    heads=None):
     """사람 박스 안의 얼굴이 상단에 있는지 확인한다.
@@ -854,23 +896,62 @@ def _force_face_ok(box, persons, frame_h, score=0.0):
     return cy <= 0.75 * float(frame_h)
 
 
+def _yolo_face_supported(frame, box, heads=None, min_score=0.62):
+    """YOLO 얼굴 후보가 실제 얼굴인지 한 번 더 확인한다.
+
+    yolo11n-face는 손·팔·차체 일부를 얼굴로 0.6~0.7에 검출한다. 이 후보를
+    그대로 그리면 얼굴이 없는 팔/차에 모자이크가 생긴다. 다음 둘 중 하나를
+    만족할 때만 인정한다.
+
+    1) 포즈 머리 키포인트 박스와 25% 이상 겹친다.
+    2) 후보 주변 크롭을 YuNet에 다시 넣었을 때 얼굴이 30% 이상 겹친다.
+
+    크롭은 320px 정사각으로 고정해 검출기 재할당 없이 빠르게 돈다.
+    """
+    try:
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        bw, bh = x2 - x1, y2 - y1
+    except (TypeError, ValueError, IndexError):
+        return False
+    if bw < 8 or bh < 8 or frame is None or frame.size == 0:
+        return False
+    heads = list(heads or [])
+    if any(_overlap_ratio(box, h) > 0.25 for h in heads):
+        return True
+    return face_crop_supported(frame, box, min_score=min_score)
+
+
 def _face_mask_margins(box):
     """얼굴 크기에 따른 마스크 여백.
 
     원거리 얼굴은 검출/추적 박스가 몇 px만 어긋나도 눈·이마가 노출된다.
     작을수록 여백을 키워 얼굴 전체를 확실히 덮고, 근접 얼굴은 옷/배경으로
-    번지지 않게 기존의 작은 여백을 유지한다.
+    번지지 않게 작은 여백을 쓴다. 임계값으로 뚝뚝 끊으면 얼굴 크기가
+    경계를 오갈 때 마스크가 갑자기 커졌다 작아지므로 연속 보간한다.
     """
     w = max(1.0, abs(float(box[2]) - float(box[0])))
     h = max(1.0, abs(float(box[3]) - float(box[1])))
     m = min(w, h)
-    if m < 40:
-        return 0.38, 0.75, 0.35
-    if m < 72:
-        return 0.20, 0.35, 0.20
-    if m < 120:
-        return 0.16, 0.28, 0.16
-    return 0.14, 0.25, 0.15
+    anchors = (
+        (32.0, 0.38, 0.75, 0.35),
+        (72.0, 0.30, 0.35, 0.22),
+        (120.0, 0.22, 0.28, 0.18),
+        (160.0, 0.18, 0.25, 0.15),
+    )
+    if m <= anchors[0][0]:
+        return anchors[0][1], anchors[0][2], anchors[0][3]
+    if m >= anchors[-1][0]:
+        return anchors[-1][1], anchors[-1][2], anchors[-1][3]
+    for (m0, s0, t0, b0), (m1, s1, t1, b1) in zip(
+            anchors, anchors[1:]):
+        if m <= m1:
+            f = (m - m0) / max(1e-6, m1 - m0)
+            # smoothstep: 경계에서 기울기가 0이라 체감 전환이 부드럽다.
+            f = f * f * (3.0 - 2.0 * f)
+            return (s0 + (s1 - s0) * f,
+                    t0 + (t1 - t0) * f,
+                    b0 + (b1 - b0) * f)
+    return anchors[-1][1], anchors[-1][2], anchors[-1][3]
 
 
 def _render_face_box(frame, box, style, blocks, blur, angle=0.0,
@@ -888,7 +969,7 @@ def _render_face_box(frame, box, style, blocks, blur, angle=0.0,
         if poly is not None:
             _adv = bool(getattr(mesh, "last_advanced", False))
             if _adv:
-                if not _poly_face_ok(poly, box, 0.45):
+                if not _poly_face_ok(poly, box, 0.70):
                     poly = None
             elif not _poly_covers_box(
                     poly, _padded_head_box(frame, box), 0.80):
@@ -1536,11 +1617,11 @@ class MosaicJob:
                     if last_persons and idx - last_persons_idx <= 8:
                         h_f, w_f = frame.shape[:2]
                         raw_dets = filter_faces_by_person(
-                            raw_dets, last_persons, min_score=0.90,
+                            raw_dets, last_persons, min_score=0.85,
                             frame_area=float(w_f * h_f))
                         raw_dets = [
                             (b, s) for b, s in raw_dets
-                            if (float(s) >= 0.90
+                            if (float(s) >= 0.85
                                 or _face_person_size_ok(b, last_persons))]
                     # YOLO 얼굴 검출기: YuNet이 놓친 마스크/누운 얼굴 보완.
                     # 위쪽(이마)만 잡힌 얼굴은 마스크까지 아래로 확장한다.
@@ -1663,6 +1744,9 @@ class MosaicJob:
                             key=lambda item: item[1], reverse=True)
                     yolo_force_boxes = []
                     yolo_force_scores = []
+                    _support_heads = [
+                        t.box for t in head_tracker.active()
+                        if t.misses <= 2]
                     try:
                         for _b, _s in yolo_raw:
                             _wide_b = _in_wide_person(_b, last_persons)
@@ -1712,7 +1796,9 @@ class MosaicJob:
                                                      frame_h=frame.shape[0]))):
                                         _covered = True
                                         break
-                                if not _covered:
+                                if (not _covered
+                                        and _yolo_face_supported(
+                                            frame, _b, _support_heads)):
                                     yolo_force_boxes.append(_exp)
                                     yolo_force_scores.append(float(_s))
                             if any(_overlap_ratio(_b, _rb) > 0.45
@@ -1725,6 +1811,9 @@ class MosaicJob:
                                     _b, last_persons,
                                     frame_h=frame.shape[0]):
                                 continue
+                            if not _yolo_face_supported(
+                                    frame, _b, _support_heads):
+                                continue
                             raw_dets.append((_exp, _s))
                         raw_dets.sort(
                             key=lambda item: item[1], reverse=True)
@@ -1735,25 +1824,49 @@ class MosaicJob:
                     active = tracker.active()
                     head_active = head_tracker.active()
                     prev_face_active = active
+                    _trace = os.environ.get("MOSAIC_FACE_TRACE") == "1"
+                    if _trace:
+                        log.info(
+                            "RAW idx=%d %s", idx,
+                            [([int(v) for v in _b], round(float(_s), 2))
+                             for _b, _s in raw_dets])
                     for t in active:
                         if t.misses == 0:
                             last_fresh[t.tid] = [idx, list(t.box)]
                     raw_face_frames.append(
                         {t.tid: list(t.box) for t in active if t.misses == 0})
-                    # 짧게 놓친 얼굴은 유지하되, 그보다 오래된 트랙은 현재
-                    # 포즈 머리와 겹칠 때만 그린다. 바닥 반사/허리/옷자락에
-                    # 남은 고스트 마스크가 오래 깜빡이는 것을 막는다.
-                    hold = max(8, int(round(fps * 6.0)))
+                    # 짧게 놓친 얼굴만 유지한다. 예전에는 6초까지 유지해
+                    # 광학 흐름이 팔/가슴/차체로 끌고 간 박스를 계속 그려
+                    # "얼굴 없는 팔 모자이크"가 생겼다. 이제 0.5초까지만
+                    # 유지하고, 3프레임 넘게 놓친 트랙은 흐르는 박스 대신
+                    # 마지막 정상 검출 위치에 고정한다.
+                    hold = max(6, int(round(fps * 0.50)))
                     fresh_heads = [t.box for t in head_active if t.misses == 0]
                     persons_now = person_frames.get(idx) or []
                     _fdict = {}
                     for t in active:
-                        if not (t.misses <= hold
-                                or any(_overlap_ratio(t.box, h) > 0.25
-                                       for h in fresh_heads)):
+                        _head_overlap = any(
+                            _overlap_ratio(t.box, h) > 0.25
+                            for h in fresh_heads)
+                        if t.misses > hold and not _head_overlap:
+                            continue
+                        box = list(t.box)
+                        if t.misses > 2:
+                            _lf = last_fresh.get(t.tid)
+                            if _lf is not None:
+                                box = list(_lf[1])
+                        # 새 트랙은 2프레임 확인 또는 포즈 머리/고신뢰
+                        # 검출을 요구한다. 손/차체를 얼굴로 한 1프레임
+                        # 오검출이 6초짜리 고스트 마스크로 자라지 않게 한다.
+                        try:
+                            _tscore = float(getattr(t, "score", 0.0))
+                        except (TypeError, ValueError):
+                            _tscore = 0.0
+                        if (int(getattr(t, "hits", 0)) < 2
+                                and _tscore < 0.85 and not _head_overlap):
                             continue
                         _ok = _face_upper_ok(
-                            t.box, persons_now, max_frac=0.22,
+                            box, persons_now, max_frac=0.22,
                             frame_h=frame.shape[0],
                             heads=fresh_heads)
                         if not _ok:
@@ -1762,25 +1875,23 @@ class MosaicJob:
                             # 단, 팔/손 오검출이 그대로 통과하는 것을 막기
                             # 위해 트랙 점수가 높거나 포즈 머리와 겹칠 때만
                             # 허용한다.
-                            if _in_wide_person(t.box, persons_now):
-                                try:
-                                    _tscore = float(
-                                        getattr(t, "score", 0.0))
-                                except (TypeError, ValueError):
-                                    _tscore = 0.0
-                                _head_overlap = any(
-                                    _overlap_ratio(t.box, h) > 0.25
-                                    for h in fresh_heads)
+                            if _in_wide_person(box, persons_now):
                                 if _tscore >= 0.75 or _head_overlap:
                                     _ok = True
                         if _ok:
-                            _fdict[t.tid] = list(t.box)
+                            _fdict[t.tid] = box
+                        if _trace:
+                            log.info(
+                                "DRAW idx=%d tid=%s box=%s score=%.2f "
+                                "miss=%d ok=%s", idx, t.tid,
+                                [int(v) for v in box], _tscore,
+                                int(t.misses), bool(_ok))
                     # YOLO 강제 박스를 슬롯 ID로 유지한다. 검출기가 1~2프레임
                     # 놓쳐도 슬롯이 마지막 박스를 들고 있어 깜빡임(노출)이
                     # 생기지 않는다. 새로 들어온 박스는 위치 게이트를 통과해야
                     # 슬롯에 들어가고, 유지 중인 박스는 게이트 재검사 없이
                     # 홀드 기간만 유지한다(사람 박스 흔들림에 깜빡이지 않게).
-                    _force_hold = max(12, int(round(fps * 0.66)))
+                    _force_hold = max(8, int(round(fps * 0.40)))
                     _fresh_held = []
                     for _fb, _fs in zip(yolo_force_boxes, yolo_force_scores):
                         try:
@@ -2148,8 +2259,19 @@ class MosaicJob:
                                   else None)
                     # 첫 프레임은 트랙 초기화 전이라 일부 얼굴이 빠질 수
                     # 있다. 다음 프레임의 트랙을 한 번 빌려 초기 노출을 막는다.
-                    _fidx = (1 if done == 0 and len(face_s) > 1 else done)
+                    _fidx = done
                     faces_now = dict(face_s[_fidx])
+                    if done == 0 and len(face_s) > 1:
+                        # 첫 프레임은 트랙 초기화 전이라 일부 얼굴이 빠질 수
+                        # 있고, 다음 프레임 박스만 쓰면 얼굴이 움직인 만큼
+                        # 마스크가 어긋난다. 두 프레임의 합집합으로 첫
+                        # 프레임을 덮어 노출/오프셋을 함께 막는다.
+                        for _tid, _bb in face_s[1].items():
+                            if _tid in faces_now:
+                                faces_now[_tid] = FaceTrack.union_box(
+                                    faces_now[_tid], _bb)
+                            else:
+                                faces_now[_tid] = _bb
                     faces_now = _tail_face_guard(
                         frame, faces_now, done, len(face_s), fps)
                     max_active = max(max_active, len(faces_now))
@@ -2179,12 +2301,11 @@ class MosaicJob:
                             tid, box[2] - box[0], box[3] - box[1])
                         bs = mosaic_block_size(side, side, blocks)
                         if tid in ghost_skip[done]:
-                            # 오래 못 보고 멀리 흘러간 박스는 날것의 mesh로
-                            # 먼저 검증한다. mesh가 얼굴을 찾으면 그 모양으로
-                            # 그리고, 못 찾았다고 마스크를 빼지 않는다.
-                            # mesh 실패=None은 '얼굴 아님'이 아니라 불확실이라
-                            # 노출(깜빡임)보다 유지가 우선이다. 아래 일반 경로의
-                            # 캐시 모양/박스 마스크로 그린다.
+                            # 마지막 정상 검출에서 얼굴 크기 이상 떨어진
+                            # 트랙은 광학 흐름이 팔/가슴/차체로 끌고 간
+                            # 고스트일 가능성이 높다. 얼굴 mesh가 확인될
+                            # 때만 그리고, 아니면 건너뛴다. (예전에는 확인
+                            # 실패 시 박스 마스크로 그려 팔 모자이크가 생겼다.)
                             raw = None
                             if mesh_refiner is not None:
                                 try:
@@ -2192,40 +2313,10 @@ class MosaicJob:
                                         frame, box)
                                 except Exception:
                                     raw = None
-                            if raw is not None:
-                                if render_face_polygon(
-                                        frame, raw, style=style, blocks=blocks,
-                                        blur=blur, block_size=bs):
-                                    rendered_tids.add(tid)
-                                    track_frames[tid] += 1
-                                    rendered_cats.add("face")
-                                    drawn_faces_frame.append(box)
-                                    debug_marks.append(
-                                        (box, (0, 255, 0), f"F{tid}"))
-                                    continue
-                        poly, _fresh = face_cache.polygon(frame, tid, box)
-                        _adv = bool(getattr(face_cache, "last_advanced", False))
-                        # 새로 계산된 마스크는 엄격하게, 캐시 투영은 관대하게
-                        # 판정한다. 1프레임만 흔들려도 폴리곤/박스를 오가면
-                        # 깜빡임으로 보이기 때문이다.
-                        try:
-                            _cov_thr = float(os.environ.get(
-                                "MOSAIC_FACE_MIN_COVER", "0.58"))
-                        except (TypeError, ValueError):
-                            _cov_thr = 0.58
-                        if not _fresh:
-                            _cov_thr = min(_cov_thr, 0.40)
-                        _poly_ok = (
-                            _poly_face_ok(
-                                poly, box, _cov_thr)
-                            if _adv else
-                            (poly is not None
-                             and _poly_covers_box(
-                                 poly, _padded_head_box(frame, box), 0.80)
-                             and _poly_size_ok(poly, box)))
-                        if _poly_ok:
+                            if raw is None:
+                                continue
                             if render_face_polygon(
-                                    frame, poly, style=style, blocks=blocks,
+                                    frame, raw, style=style, blocks=blocks,
                                     blur=blur, block_size=bs):
                                 rendered_tids.add(tid)
                                 track_frames[tid] += 1
@@ -2233,24 +2324,83 @@ class MosaicJob:
                                 drawn_faces_frame.append(box)
                                 debug_marks.append(
                                     (box, (0, 255, 0), f"F{tid}"))
+                            continue
+                        # 포즈 머리 키포인트가 있으면 얼굴 박스보다 넓은
+                        # '머리 전체'를 마스크 범위로 쓴다. 옆모습에서
+                        # 검출 박스가 좁아 귀/볼이 남거나, 턱수염이 박스
+                        # 아래로 나오는 것을 막는다. 크기는 포즈 머리
+                        # 기준으로 안정적이라 프레임마다 급변하지 않는다.
+                        mask_box = box
+                        try:
+                            _heads = (head_s[done]
+                                      if done < len(head_s) else {})
+                            _hb = _match_head_box(box, _heads)
+                            if _hb is not None:
+                                _fw = max(1.0, box[2] - box[0])
+                                _fh = max(1.0, box[3] - box[1])
+                                _hw = max(1.0, _hb[2] - _hb[0])
+                                _hh = max(1.0, _hb[3] - _hb[1])
+                                if (0.95 * _fh <= _hh <= 2.0 * _fh
+                                        and _hw <= 1.8 * _fw):
+                                    mask_box = [
+                                        min(box[0], _hb[0]),
+                                        min(box[1], _hb[1]),
+                                        max(box[2], _hb[2]),
+                                        max(box[3], _hb[3])]
+                        except Exception:
+                            mask_box = box
+                        poly, _fresh = face_cache.polygon(
+                            frame, tid, mask_box)
+                        _adv = bool(getattr(face_cache, "last_advanced", False))
+                        # 새로 계산된 마스크는 엄격하게, 캐시 투영은 관대하게
+                        # 판정한다. 1프레임만 흔들려도 폴리곤/박스를 오가면
+                        # 깜빡임으로 보이기 때문이다.
+                        try:
+                            _cov_thr = float(os.environ.get(
+                                "MOSAIC_FACE_MIN_COVER", "0.78"))
+                        except (TypeError, ValueError):
+                            _cov_thr = 0.78
+                        if not _fresh:
+                            # 캐시 폴리곤은 박스 투영이라 새 마스크보다
+                            # 안정적이지만, 옆모습에서 일부만 덮으면
+                            # 고정 얼굴형으로 대체해 노출을 막는다.
+                            _cov_thr = min(_cov_thr, 0.68)
+                        _poly_ok = (
+                            (_poly_face_ok(poly, mask_box, _cov_thr)
+                             and _poly_covers_face(poly, mask_box, _cov_thr))
+                            if _adv else
+                            (poly is not None
+                             and _poly_covers_box(
+                                 poly, _padded_head_box(frame, mask_box), 0.80)
+                             and _poly_size_ok(poly, mask_box)))
+                        if _poly_ok:
+                            if render_face_polygon(
+                                    frame, poly, style=style, blocks=blocks,
+                                    blur=blur, block_size=bs):
+                                rendered_tids.add(tid)
+                                track_frames[tid] += 1
+                                rendered_cats.add("face")
+                                drawn_faces_frame.append(mask_box)
+                                debug_marks.append(
+                                    (mask_box, (0, 255, 0), f"F{tid}"))
                                 continue
                         if _render_face_box(
-                                frame, box, style, blocks, blur,
+                                frame, mask_box, style, blocks, blur,
                                 angle=ang, mesh=None, block_size=bs):
                             rendered_tids.add(tid)
                             track_frames[tid] += 1
                             rendered_cats.add("face")
-                            drawn_faces_frame.append(box)
+                            drawn_faces_frame.append(mask_box)
                         elif os.environ.get(
                                 "MOSAIC_FACE_FAIL_CLOSED", "1") != "0":
                             # Last-resort privacy guard: if both the polygon
                             # and the normal box renderer fail, paint a solid
                             # rectangle.  Never leave a detected face clear.
                             try:
-                                fx1 = max(0, int(box[0]))
-                                fy1 = max(0, int(box[1]))
-                                fx2 = min(W - 1, int(box[2]))
-                                fy2 = min(H - 1, int(box[3]))
+                                fx1 = max(0, int(mask_box[0]))
+                                fy1 = max(0, int(mask_box[1]))
+                                fx2 = min(W - 1, int(mask_box[2]))
+                                fy2 = min(H - 1, int(mask_box[3]))
                                 if fx2 > fx1 and fy2 > fy1:
                                     frame[fy1:fy2 + 1, fx1:fx2 + 1] = 0
                                     rendered_tids.add(tid)
@@ -2259,7 +2409,7 @@ class MosaicJob:
                                     drawn_faces_frame.append(box)
                             except Exception:
                                 log.exception("얼굴 fail-closed 렌더 실패")
-                        debug_marks.append((box, (0, 255, 0), f"F{tid}"))
+                        debug_marks.append((mask_box, (0, 255, 0), f"F{tid}"))
                     if DRAW_HEAD_FALLBACK:
                         for tid, head in head_s[done].items():
                             # YuNet 얼굴이 이미 잡힌 사람에게 머리 보완 트랙이
@@ -3204,7 +3354,9 @@ class MosaicJob:
             poly, _fresh = cache.polygon(fc.frame, tid, fbox)
             _adv = bool(getattr(cache, "last_advanced", False))
             _poly_ok = (
-                _poly_face_ok(poly, fbox, 0.45)
+                (_poly_covers_face(poly, fbox, 0.70)
+                 and _poly_size_ok(poly, fbox, max_scale=1.45,
+                                   max_area=1.45))
                 if _adv else
                 (poly is not None
                  and _poly_covers_box(

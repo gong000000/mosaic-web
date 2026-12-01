@@ -347,6 +347,60 @@ def detect_faces(frame_bgr, score_threshold=MIN_FACE_SCORE,
         frame_bgr, score_threshold, max_area, upscale=upscale)
 
 
+def face_crop_supported(frame_bgr, box, min_score=0.58):
+    """YOLO 얼굴 후보를 주변 크롭의 YuNet 재검출로 확인한다.
+
+    yolo11n-face는 손/팔/차체를 얼굴로 0.6~0.7에 검출한다. 후보 주변을
+    320px로 정규화해 YuNet에 다시 넣고, 얼굴이 30% 이상 겹칠 때만 True.
+    크롭 크기를 고정해 검출기 재할당 없이 빠르게 반복 호출할 수 있다.
+    """
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False
+    try:
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        bw, bh = x2 - x1, y2 - y1
+    except (TypeError, ValueError, IndexError):
+        return False
+    if bw < 8 or bh < 8:
+        return False
+    fh, fw = frame_bgr.shape[:2]
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    side = max(bw, bh) * 1.9
+    sx1 = max(0, int(round(cx - side / 2.0)))
+    sy1 = max(0, int(round(cy - side / 2.0)))
+    sx2 = min(fw, int(round(cx + side / 2.0)))
+    sy2 = min(fh, int(round(cy + side / 2.0)))
+    crop = frame_bgr[sy1:sy2, sx1:sx2]
+    if crop.size == 0 or crop.shape[0] < 12 or crop.shape[1] < 12:
+        return False
+    try:
+        scale = 320.0 / max(1, max(crop.shape[:2]))
+        tw = max(16, int(round(crop.shape[1] * scale)))
+        th = max(16, int(round(crop.shape[0] * scale)))
+        crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_LINEAR)
+        dets = YuNetFaceDetector.shared()._detect_once(
+            crop, max(0.58, float(min_score)), max_area=1.0)
+    except Exception:
+        return False
+    inv = 1.0 / max(1e-6, scale)
+    for fb, _fs in dets or []:
+        try:
+            gx1 = sx1 + float(fb[0]) * inv
+            gy1 = sy1 + float(fb[1]) * inv
+            gx2 = sx1 + float(fb[2]) * inv
+            gy2 = sy1 + float(fb[3]) * inv
+        except (TypeError, ValueError, IndexError):
+            continue
+        ix1, iy1 = max(x1, gx1), max(y1, gy1)
+        ix2, iy2 = min(x2, gx2), min(y2, gy2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        small = min(max(1.0, bw * bh),
+                    max(1.0, (gx2 - gx1) * (gy2 - gy1)))
+        if inter / small > 0.30:
+            return True
+    return False
+
+
 def _map_box_back(box, rotation, width, height):
     """회전시켜 검출한 얼굴 박스를 원본 좌표로 되돌린다."""
     x1, y1, x2, y2 = [float(v) for v in box[:4]]

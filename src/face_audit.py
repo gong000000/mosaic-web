@@ -16,10 +16,11 @@ import cv2
 import numpy as np
 
 from .errors import RenderCancelled
-from .faces import detect_faces, detect_faces_rotated, detect_faces_yolo
+from .faces import (detect_faces, detect_faces_rotated, detect_faces_yolo,
+                    face_crop_supported)
 from .models import MODEL_LOCK, get_model
 from .render import (FFmpegFrameWriter, cleanup_tmp, mux_audio_h264,
-                     render_region)
+                     render_face_ellipse, render_region)
 
 
 def _env_int(name, default):
@@ -45,6 +46,26 @@ def _box_iou(a, b):
     aa = max(1.0, ax2 - ax1) * max(1.0, ay2 - ay1)
     ba = max(1.0, bx2 - bx1) * max(1.0, by2 - by1)
     return inter / max(1.0, aa + ba - inter)
+
+
+def _flat_ratio(img):
+    """영역 안에서 '완전히 평평한' 5x5 패치의 비율.
+
+    픽셀 모자이크/블러/검정 마스크는 블록 내부가 균일해 이 값이 0.4~1.0로
+    높다. 가려지지 않은 실제 얼굴은 눈·코·입·머리카락 때문에 0.05~0.2로
+    낮다. 평균 색차만 보면 이미 가려진 얼굴을 노출로 오판하므로, 출력
+    영역의 평탄도를 함께 본다.
+    """
+    try:
+        g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if g.size == 0:
+            return 0.0
+        mean = cv2.blur(g, (5, 5))
+        sq = cv2.blur(g * g, (5, 5))
+        var = np.maximum(0.0, sq - mean * mean)
+        return float((var < 4.0).mean())
+    except Exception:
+        return 0.0
 
 
 def _probe(path):
@@ -122,17 +143,24 @@ def _person_size_ok(box, persons, max_w=0.75, max_h=0.55):
     return True
 
 
-def _face_position_ok(box, persons, score):
+def _face_position_ok(box, persons, score, heads=None):
     """감사 보정도 렌더러와 같은 얼굴 위치 게이트를 쓴다.
 
-    팔/가슴/옷자락의 YOLO 오검출을 사후 보정으로 다시 칠하는 것을 막는다.
+    팔/가슴/옷자락의 오검출을 사후 보정으로 다시 칠하는 것을 막는다.
+    사람 박스가 아예 없으면 0.90 이상의 고신뢰 검출만 인정한다.
     """
-    if not persons:
+    try:
+        score = float(score)
+    except (TypeError, ValueError):
+        return False
+    heads = list(heads or [])
+    if heads and any(_box_iou(box, h) > 0.25 for h in heads):
         return True
+    if not persons:
+        return score >= 0.90
     try:
         x1, y1, x2, y2 = [float(v) for v in box[:4]]
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        score = float(score)
     except (TypeError, ValueError):
         return False
     for px1, py1, px2, py2 in persons:
@@ -142,11 +170,10 @@ def _face_position_ok(box, persons, score):
         if not (px1 <= cx <= px2 and py1 <= cy <= py2):
             continue
         rel = (cy - py1) / max(1.0, ph)
-        if score >= 0.65:
-            return rel <= 0.60
-        wide = pw > 1.15 * max(1.0, ph)
-        return rel <= (0.30 if wide else 0.18)
-    return True
+        # 손/팔은 사람 박스 중간(0.45~0.65)에 걸린다. 얼굴은 상단 40%
+        # 안에 있고, 고신뢰(0.90+) 검출은 숙인 사람을 위해 60%까지 허용.
+        return rel <= (0.60 if score >= 0.90 else 0.40)
+    return score >= 0.90
 
 
 def audit_faces(input_path, output_path, cancel_fn=None):
@@ -159,7 +186,10 @@ def audit_faces(input_path, output_path, cancel_fn=None):
                 "frames": [], "error": "영상 프레임을 읽을 수 없습니다."}
     max_samples = max(10, _env_int("MOSAIC_FACE_AUDIT_SAMPLES", 240))
     step = max(1, total // max_samples)
-    threshold = max(0.1, _env_float("MOSAIC_FACE_AUDIT_DIFF", 3.0))
+    # 모자이크(픽셀/블러)는 얼굴을 지워도 평균 색차가 3~8 정도 남는다.
+    # 임계값이 3이면 '이미 가려진 얼굴'을 노출로 오판해 그 위에 더 큰
+    # 사각형을 덧그리게 된다. 실제 노출은 색차가 1~2 수준이므로 8로 둔다.
+    threshold = max(0.1, _env_float("MOSAIC_FACE_AUDIT_DIFF", 8.0))
     rotate = os.environ.get("MOSAIC_FACE_ROTATE", "1") != "0"
     person_model = None
     if os.environ.get("MOSAIC_FACE_AUDIT_PERSON", "1") != "0":
@@ -193,20 +223,17 @@ def audit_faces(input_path, output_path, cancel_fn=None):
                         if any(_box_iou(_yb, _db) > 0.45
                                for _db, _ds, _iy in dets):
                             continue
+                        # YOLO는 손/팔/차체를 얼굴로 0.6~0.7에 검출한다.
+                        # 이걸 그대로 '누락 얼굴'로 보정하면 얼굴 없는
+                        # 팔/차에 사각 모자이크가 생긴다. 크롭 YuNet 재검출로
+                        # 실제 얼굴일 때만 보정 대상에 넣는다.
+                        if not face_crop_supported(fi, _yb, min_score=0.62):
+                            continue
                         dets.append((_yb, _ys, True))
                 except Exception:
                     pass
                 persons = (_person_boxes(person_model, fi)
                            if person_model is not None else None)
-                # A correctly masked face should not still be detectable in
-                # the rendered frame.  Check the output too; this catches the
-                # "last frames lost tracking" case where mean diff alone is
-                # just above the threshold.
-                try:
-                    out_dets = (detect_faces_rotated(fo) if rotate
-                                else detect_faces(fo))
-                except Exception:
-                    out_dets = []
                 for box, score, is_yolo in dets:
                     try:
                         x1, y1, x2, y2 = [int(round(float(v)))
@@ -256,23 +283,28 @@ def audit_faces(input_path, output_path, cancel_fn=None):
                             a[ly1:ly2, ux1:ux2], b[ly1:ly2, ux1:ux2])))
                         # 얼굴 위/아래 중 한쪽만 가려진 부분 마스크도 잡는다.
                         diff = min(diff, du, dl)
-                    visible = (diff < 8.0 and any(
-                        _box_iou(box, ob) >= 0.40 and float(oscore) >= 0.60
-                        for ob, oscore in out_dets))
                     checked += 1
-                    if diff >= threshold and not visible:
+                    # 색차가 임계값 이상이거나 출력 얼굴이 평탄(픽셀/블러/
+                    # 검정 마스크)하면 이미 가려진 것으로 본다. (픽셀
+                    # 모자이크는 얼굴 검출기가 여전히 얼굴을 찾을 수 있어
+                    # '출력에서 검출됨'만으로 노출이라 판단하면 안 된다.)
+                    flat = _flat_ratio(b)
+                    if diff >= threshold or flat > 0.32:
                         continue
                     row = {"frame": int(idx),
                            "box": [int(x1), int(y1), int(x2), int(y2)],
                            "score": round(score, 3),
                            "source": "yolo" if is_yolo else "yunet",
                            "diff": round(float(diff), 2),
-                           "visible_in_output": bool(visible)}
+                           "flat": round(float(flat), 2),
+                           "visible_in_output": False}
                     suspicious.append(row)
                     side = min(x2 - x1, y2 - y1)
-                    if side >= 28 and (
-                            (is_yolo and score >= 0.55)
-                            or score >= 0.78):
+                    # 보정은 확실한 얼굴만. 낮은 점수는 손/팔/차체
+                    # 오검출일 수 있어 사각형을 덧그리지 않는다.
+                    if side >= 32 and (
+                            (is_yolo and score >= 0.72)
+                            or (not is_yolo and score >= 0.88)):
                         fixable.append(row)
             idx += 1
     finally:
@@ -308,10 +340,12 @@ def fix_audited_faces(output_path, fixes, *, style="pixel", blocks=30,
             frame = int(row["frame"])
         except (TypeError, ValueError, KeyError):
             continue
-        for k in range(-2, 3):
-            fidx = frame + k
-            if 0 <= fidx < total:
-                by_frame.setdefault(fidx, []).append(row["box"])
+        # 보정은 감사에서 실제로 얼굴이 노출된 바로 그 프레임에만 한다.
+        # 앞뒤 ±2프레임까지 같은 사각형을 덧그리면 이미 가려진 얼굴 위에
+        # 더 큰 박스가 5프레임 동안 얹혀 '갑자기 커졌다 작아지는' 현상이
+        # 생긴다. 60fps에서 1프레임 노출은 육안으로 거의 보이지 않는다.
+        if 0 <= frame < total:
+            by_frame.setdefault(frame, []).append(row["box"])
     tmp = output_path + ".auditfix.mp4"
     muxed = output_path + ".audited.mp4"
     cleanup_tmp(tmp)
@@ -335,11 +369,18 @@ def fix_audited_faces(output_path, fixes, *, style="pixel", blocks=30,
                         continue
                     uniq.append(box)
                 for box in uniq:
-                    x1, y1, x2, y2 = _expand_box(box, w, h)
-                    if render_region(frame, x1, y1, x2, y2,
-                                     style=style,
-                                     blocks=min(60, int(blocks) + 10),
-                                     blur=max(int(blur), 81), pad=0):
+                    # 감사 박스는 이미 얼굴 검출 박스다. 크게 확장하면
+                    # 이마/머리카락/목까지 덮어 주변 마스크보다 갑자기
+                    # 커 보이므로 최소 여백만 준다.
+                    x1, y1, x2, y2 = _expand_box(
+                        box, w, h, side=0.10, top=0.20, bottom=0.10)
+                    if render_face_ellipse(
+                            frame, x1, y1, x2, y2,
+                            style=style, blocks=blocks, blur=blur):
+                        fixed += 1
+                    elif render_region(frame, x1, y1, x2, y2,
+                                       style=style, blocks=blocks,
+                                       blur=blur, pad=0):
                         fixed += 1
             writer.write(frame)
             idx += 1

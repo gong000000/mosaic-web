@@ -986,7 +986,24 @@ def test_small_face_mask_gets_larger_margins():
     large = _face_mask_margins([0, 0, 240, 300])
     assert small[0] > large[0]
     assert small[1] > large[1]
-    assert large == (0.14, 0.25, 0.15)
+    assert large == (0.18, 0.25, 0.15)
+
+
+def test_face_mask_margins_change_continuously():
+    from src.pipeline import _face_mask_margins
+    prev = None
+    for side in range(20, 220):
+        vals = _face_mask_margins([0, 0, side, side])
+        if prev is not None:
+            assert max(abs(a - b) for a, b in zip(vals, prev)) < 0.03
+        prev = vals
+
+
+def test_yolo_face_crop_rejects_non_face():
+    from src.faces import face_crop_supported
+    import numpy as np
+    frame = np.zeros((240, 320, 3), np.uint8)
+    assert not face_crop_supported(frame, [100, 80, 180, 160])
 
 
 def test_crop_face_scan_skips_large_foreground_person(monkeypatch):
