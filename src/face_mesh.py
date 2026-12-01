@@ -477,7 +477,7 @@ class FacePolyCache:
     같은 점 개수로 리샘플한 뒤 EMA로 섞어 모양 떨림을 없앤다.
     """
 
-    def __init__(self, mesh=None, refresh_every=0, alpha=0.30,
+    def __init__(self, mesh=None, refresh_every=0, alpha=0.40,
                  advanced=True):
         self.mesh = mesh
         self.refresh_every = max(0, int(refresh_every))
@@ -646,14 +646,14 @@ class FacePolyCache:
                     if old_area > 1.0 and new_area > 1.0:
                         try:
                             max_grow = float(os.environ.get(
-                                "MOSAIC_FACE_MASK_MAX_GROW", "1.20"))
+                                "MOSAIC_FACE_MASK_MAX_GROW", "1.08"))
                         except (TypeError, ValueError):
-                            max_grow = 1.20
+                            max_grow = 1.08
                         try:
                             min_keep = float(os.environ.get(
-                                "MOSAIC_FACE_MASK_MIN_GROW", "0.85"))
+                                "MOSAIC_FACE_MASK_MIN_GROW", "0.92"))
                         except (TypeError, ValueError):
-                            min_keep = 0.85
+                            min_keep = 0.92
                         ratio = new_area / old_area
                         if ratio > max_grow:
                             poly = _scale_poly_to_area(
@@ -669,7 +669,7 @@ class FacePolyCache:
                 if m is not None and m["age"] <= 4:
                     try:
                         old_proj = _from_rel(m["rel"], bx)
-                        blend = _poly_iou(old_proj, poly) >= 0.55
+                        blend = _poly_iou(old_proj, poly) >= 0.35
                     except Exception:
                         blend = False
                 if blend:
