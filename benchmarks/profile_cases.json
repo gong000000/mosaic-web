@@ -1,0 +1,141 @@
+{
+  "note": "Automatically selected by FaceMesh yaw; not human-labelled.",
+  "cases": [
+    {
+      "id": "profile_street_0_left",
+      "video": "STREET_VIDEO",
+      "frame": 0,
+      "box": [
+        442,
+        601,
+        483,
+        654
+      ],
+      "tags": [
+        "profile_left",
+        "profile_auto"
+      ],
+      "yaw": -0.692,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_subway_0_right",
+      "video": "SUBWAY_VIDEO",
+      "frame": 0,
+      "box": [
+        698,
+        198,
+        746,
+        258
+      ],
+      "tags": [
+        "profile_right",
+        "profile_auto"
+      ],
+      "yaw": 0.681,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_subway_110_right",
+      "video": "SUBWAY_VIDEO",
+      "frame": 110,
+      "box": [
+        734,
+        242,
+        781,
+        298
+      ],
+      "tags": [
+        "profile_right",
+        "profile_auto"
+      ],
+      "yaw": 0.617,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_dance_220_left",
+      "video": "DANCE_VIDEO",
+      "frame": 220,
+      "box": [
+        378,
+        454,
+        426,
+        513
+      ],
+      "tags": [
+        "profile_left",
+        "profile_auto"
+      ],
+      "yaw": -0.42,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_dance_50_right",
+      "video": "DANCE_VIDEO",
+      "frame": 50,
+      "box": [
+        303,
+        375,
+        365,
+        447
+      ],
+      "tags": [
+        "profile_right",
+        "profile_auto"
+      ],
+      "yaw": 0.369,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_dance_640_left",
+      "video": "DANCE_VIDEO",
+      "frame": 640,
+      "box": [
+        455,
+        393,
+        500,
+        458
+      ],
+      "tags": [
+        "profile_left",
+        "profile_auto"
+      ],
+      "yaw": -0.367,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_subway_40_left",
+      "video": "SUBWAY_VIDEO",
+      "frame": 40,
+      "box": [
+        649,
+        297,
+        706,
+        354
+      ],
+      "tags": [
+        "profile_left",
+        "profile_auto"
+      ],
+      "yaw": -0.286,
+      "label_source": "mediapipe_mesh_yaw"
+    },
+    {
+      "id": "profile_dance_290_left",
+      "video": "DANCE_VIDEO",
+      "frame": 290,
+      "box": [
+        113,
+        578,
+        178,
+        655
+      ],
+      "tags": [
+        "profile_left",
+        "profile_auto"
+      ],
+      "yaw": -0.254,
+      "label_source": "mediapipe_mesh_yaw"
+    }
+  ]
+}

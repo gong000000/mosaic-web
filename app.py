@@ -336,6 +336,10 @@ def _render_job_card(job, pos, user):
             st.progress(0.0, text=text)
         elif status == "running":
             st.progress(frac, text=f"렌더 중 · {int(frac * 100)}%")
+            if _worker_ready and _heavy_off:
+                st.caption(
+                    "정밀 모드 · GPU worker가 얼굴/OCR을 처리 중 "
+                    "(실패 시 안전 폴백)")
         elif status == "cancelled":
             st.warning("작업이 취소되었습니다.")
         elif status == "failed":
@@ -392,6 +396,9 @@ def _render_job_card(job, pos, user):
                     st.caption(
                         f"얼굴 마스크 점검 실패: {audit.get('error')}")
             worker = (audit.get("worker") or {}) if isinstance(audit, dict) else {}
+            if not worker and _worker_ready:
+                st.caption(
+                    "정밀 모드 · GPU worker 설정됨 (이전 작업은 상세 기록 없음)")
             if worker and not worker.get("enabled"):
                 st.caption("안전 모드 · GPU worker 미설정")
             elif worker.get("enabled"):
@@ -758,6 +765,16 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+_worker_ready = bool(os.environ.get("MOSAIC_GPU_WORKER", "").strip())
+_heavy_off = os.environ.get("MOSAIC_APP_HEAVY", "1") == "0"
+if _worker_ready and _heavy_off:
+    st.caption(
+        "🟢 정밀 모드 · GPU worker "
+        "(SAM 2.1 + face parsing + RapidOCR)")
+else:
+    st.caption(
+        "🟡 안전 모드 · GPU worker 미설정, 로컬 mesh/박스 fallback")
 
 if current_user in ADMIN_USERS:
     with st.expander("🛠 관리자 · 전체 작업/강퇴", expanded=True):

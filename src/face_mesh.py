@@ -178,6 +178,7 @@ class FaceMeshRefiner:
 
     def _mesh_polygon(self, frame_bgr, box):
         """FaceLandmarker 478점 hull. 실패하면 None."""
+        self.last_yaw = 0.0
         if not self._mesh_available():
             return None
         try:
@@ -220,6 +221,14 @@ class FaceMeshRefiner:
                 [[p.x * (cx2 - cx1) / scale + cx1,
                   p.y * (cy2 - cy1) / scale + cy1]
                  for p in fl], np.float32)
+            try:
+                eye_r, eye_l, nose = pts[33], pts[263], pts[1]
+                inter = float(np.linalg.norm(eye_l - eye_r))
+                self.last_yaw = float(
+                    (nose[0] - (eye_r[0] + eye_l[0]) / 2.0)
+                    / max(1.0, inter))
+            except Exception:
+                self.last_yaw = 0.0
             hull = cv2.convexHull(pts.reshape(-1, 1, 2)).reshape(-1, 2)
             if len(hull) < 8:
                 return None
@@ -481,6 +490,7 @@ class FacePolyCache:
         self._skip_frame = None
         self._call_no = 0
         self.last_advanced = False
+        self.last_yaw = 0.0
 
     def precompute(self, frame_bgr, items):
         """Run the expensive mask refiner once per frame for all faces.

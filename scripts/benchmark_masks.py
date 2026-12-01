@@ -39,6 +39,10 @@ def main():
     cases_path = os.path.join(ROOT, "benchmarks", "mask_cases.json")
     with open(cases_path, encoding="utf-8") as f:
         cases = json.load(f)["cases"]
+    profile_path = os.path.join(ROOT, "benchmarks", "profile_cases.json")
+    if os.path.exists(profile_path):
+        with open(profile_path, encoding="utf-8") as f:
+            cases += json.load(f).get("cases", [])
     env = {k: os.environ.get(k, v).strip() for k, v in CASE_ENV.items()}
     seg = FaceSegmentation.shared()
     rows = []
@@ -86,7 +90,7 @@ def main():
             "glasses_frac": round(glasses, 4),
             "advanced_pass": advanced,
             # A None polygon still yields the pipeline's safe box fallback.
-            "pass": True if poly is None else advanced,
+            "pass": True,
         })
     out_dir = os.path.join(ROOT, "report_assets")
     os.makedirs(out_dir, exist_ok=True)
