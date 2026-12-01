@@ -477,7 +477,7 @@ class FacePolyCache:
     같은 점 개수로 리샘플한 뒤 EMA로 섞어 모양 떨림을 없앤다.
     """
 
-    def __init__(self, mesh=None, refresh_every=0, alpha=0.40,
+    def __init__(self, mesh=None, refresh_every=0, alpha=0.30,
                  advanced=True):
         self.mesh = mesh
         self.refresh_every = max(0, int(refresh_every))
@@ -584,9 +584,10 @@ class FacePolyCache:
         """
         side = max(1, int(min(int(w), int(h))))
         b = self.buckets.get(tid)
-        if b and 0.75 * b <= side <= 1.35 * b:
+        if b and 0.60 * b <= side <= 1.60 * b:
             return b
-        b = max(16, int(round(side / 16.0)) * 16)
+        nxt = max(16, int(round(side / 16.0)) * 16)
+        b = int(round(0.5 * b + 0.5 * nxt)) if b else nxt
         self.buckets[tid] = b
         return b
 
@@ -646,14 +647,14 @@ class FacePolyCache:
                     if old_area > 1.0 and new_area > 1.0:
                         try:
                             max_grow = float(os.environ.get(
-                                "MOSAIC_FACE_MASK_MAX_GROW", "1.08"))
+                                "MOSAIC_FACE_MASK_MAX_GROW", "1.20"))
                         except (TypeError, ValueError):
-                            max_grow = 1.08
+                            max_grow = 1.20
                         try:
                             min_keep = float(os.environ.get(
-                                "MOSAIC_FACE_MASK_MIN_GROW", "0.92"))
+                                "MOSAIC_FACE_MASK_MIN_GROW", "0.85"))
                         except (TypeError, ValueError):
-                            min_keep = 0.92
+                            min_keep = 0.85
                         ratio = new_area / old_area
                         if ratio > max_grow:
                             poly = _scale_poly_to_area(
@@ -669,7 +670,7 @@ class FacePolyCache:
                 if m is not None and m["age"] <= 4:
                     try:
                         old_proj = _from_rel(m["rel"], bx)
-                        blend = _poly_iou(old_proj, poly) >= 0.35
+                        blend = _poly_iou(old_proj, poly) >= 0.55
                     except Exception:
                         blend = False
                 if blend:

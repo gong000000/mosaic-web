@@ -530,7 +530,8 @@ class RenderQueue:
                             and os.environ.get(
                                 "MOSAIC_FACE_AUDIT_FIX", "1") != "0"):
                         fixed = face_audit.fix_audited_faces(
-                            output_path, audit.get("fixes") or [],
+                            output_path,
+                            audit.get("frames") or audit.get("fixes") or [],
                             style=plan.settings.style,
                             blocks=plan.settings.blocks,
                             blur=plan.settings.blur,
