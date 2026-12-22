@@ -12,7 +12,7 @@ mediapipe==1.2.3
 openai==3.28.0
 # OCR / face parsing / ByteTrack adapters (optional at runtime)
 rapidocr_onnxruntime==1.4.4
-transformers==5.19.0
+transformers==5.25.0
 safetensors==0.8.0
 fastapi==0.165.0
 requests==2.34.2
